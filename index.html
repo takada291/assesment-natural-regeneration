@@ -127,6 +127,10 @@
             display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: bold;
             color: #fff; background-color: #8e44ad; border-radius: 4px; margin-bottom: 6px;
         }
+        .warn-banner {
+            background: #fff3cd; border: 1px solid #ffeeba; color: #856404;
+            padding: 6px 8px; border-radius: 4px; font-size: 11.5px; margin-bottom: 6px;
+        }
 
         /* 右カラム：更新判断カード */
         .calc-card {
@@ -257,7 +261,7 @@
 
 <!-- ヘッダー -->
 <div id="controls">
-    <span class="app-title">🌱 天然更新 v0.6</span>
+    <span class="app-title">🌱 天然更新 v0.7</span>
     
     <div class="control-group">
         <span>🔑 APIキー:</span>
@@ -267,7 +271,7 @@
     <div class="control-group">
         <span>🧠 思考レベル:</span>
         <select id="thinkingLevelSelect">
-            <option value="LOW">Low (高速・省エネ)</option>
+            <option value="LOW">Low (高速・省コスト)</option>
             <option value="MEDIUM" selected>Medium (推奨バランス)</option>
             <option value="HIGH">High (高精度・標準)</option>
         </select>
@@ -445,22 +449,44 @@
 </div>
 
 <script>
+    // アプリ別の既定思考レベル（"LOW" | "MEDIUM" | "HIGH"）
+    // ※検証後にコスト最適化で常時LOW運用へ切り替える場合はここを "LOW" に変更
+    const APP_DEFAULT_THINKING_LEVEL = "MEDIUM";
+    const THINKING_LEVEL_STORAGE_KEY = "gemini_thinking_level_natural_regen";
+
     // ==========================================
-    // 初期設定・APIキー読み込み
+    // 初期設定・APIキーおよび思考レベル読み込み
     // ==========================================
     document.addEventListener("DOMContentLoaded", () => {
         const savedKey = localStorage.getItem('gemini_api_key_forest');
         if (savedKey) {
             document.getElementById('geminiApiKey').value = savedKey;
         }
+        const levelSelect = document.getElementById('thinkingLevelSelect');
+        const savedLevel = localStorage.getItem(THINKING_LEVEL_STORAGE_KEY);
+        if (savedLevel && ["LOW", "MEDIUM", "HIGH"].includes(savedLevel)) {
+            levelSelect.value = savedLevel;
+        } else {
+            levelSelect.value = APP_DEFAULT_THINKING_LEVEL;
+        }
+        levelSelect.addEventListener('change', () => {
+            localStorage.setItem(THINKING_LEVEL_STORAGE_KEY, levelSelect.value);
+        });
         updateFrameDimensionTexts();
         updateCalculation();
     });
 
     // ==========================================
-    // Gemini API 呼び出し共通基盤 (Hydrogen優先・フォールバック付き)
+    // Gemini API 共通基盤（2026年12月改定対応版）
+    // - MODEL_CANDIDATES: Hydrogen優先、429/503時の保険として3.8 Flash
+    // - 非推奨パラメータ（temperature/topP/topK/frequencyPenalty/presencePenalty）を除外
+    // - maxOutputTokens未制限で思考トークン消費による途切れを防止
+    // - アプリごとに thinkingLevel を引数指定可能
     // ==========================================
-    const MODEL_CANDIDATES = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"];
+    const MODEL_CANDIDATES = ["gemini-4-hydrogen", "gemini-3.8-flash"];
+    const UNSUPPORTED_GEN_PARAMS = [
+        "temperature", "topP", "topK", "frequencyPenalty", "presencePenalty"
+    ];
 
     async function fetchWithTimeout(url, options, timeoutMs = 45000) {
         const controller = new AbortController();
@@ -472,44 +498,69 @@
         }
     }
 
-    async function callGeminiWithFallback(apiKey, basePayload, onStatusUpdate) {
+    function buildCleanPayload(basePayload, modelName, thinkingLevel) {
+        const payload = JSON.parse(JSON.stringify(basePayload));
+        const cleanConfig = { ...(payload.generationConfig || {}) };
+        UNSUPPORTED_GEN_PARAMS.forEach(key => delete cleanConfig[key]);
+
+        const supportsThinking = modelName.startsWith("gemini-4") || modelName.startsWith("gemini-3");
+        if (supportsThinking && thinkingLevel) {
+            cleanConfig.thinkingConfig = { thinkingLevel: thinkingLevel };
+        }
+        if (Object.keys(cleanConfig).length > 0) {
+            payload.generationConfig = cleanConfig;
+        } else {
+            delete payload.generationConfig;
+        }
+        return payload;
+    }
+
+    async function callGeminiWithFallback(apiKey, basePayload, options = {}) {
+        const {
+            thinkingLevel = APP_DEFAULT_THINKING_LEVEL,
+            onStatusUpdate = null
+        } = options;
         let lastErrorMsg = "";
-        const selectedThinkingLevel = document.getElementById('thinkingLevelSelect')?.value || "MEDIUM";
 
         for (const modelName of MODEL_CANDIDATES) {
-            if (onStatusUpdate) onStatusUpdate(`${modelName} (${selectedThinkingLevel})`);
-            const supportsThinking = modelName.startsWith("gemini-4") || modelName.startsWith("gemini-3");
-            const payloadWithThinking = JSON.parse(JSON.stringify(basePayload));
-            if (supportsThinking) {
-                payloadWithThinking.generationConfig = {
-                    ...(payloadWithThinking.generationConfig || {}),
-                    thinkingConfig: { thinkingLevel: selectedThinkingLevel }
-                };
-            }
+            if (onStatusUpdate) onStatusUpdate(`${modelName} (${thinkingLevel})`);
+            const requestPayload = buildCleanPayload(basePayload, modelName, thinkingLevel);
+            const hasThinking = Boolean(requestPayload.generationConfig?.thinkingConfig);
+
             try {
                 let response = await fetchWithTimeout(
                     `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
-                    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payloadWithThinking) },
+                    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(requestPayload) },
                     45000
                 );
                 let data = await response.json();
-                if (data.error && response.status === 400 && supportsThinking) {
+
+                // thinkingConfig が400系エラーとなる場合の安全フォールバック
+                if (data.error && response.status === 400 && hasThinking) {
+                    const fallbackPayload = buildCleanPayload(basePayload, modelName, null);
                     response = await fetchWithTimeout(
                         `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
-                        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(basePayload) },
+                        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fallbackPayload) },
                         45000
                     );
                     data = await response.json();
                 }
+
                 if (data.error) {
                     lastErrorMsg = `[${modelName}] ${data.error.message}`;
                     continue;
                 }
-                if (data.candidates && data.candidates[0] && data.candidates[0].content) {
-                    const parts = data.candidates[0].content.parts || [];
+
+                const candidate = data.candidates?.[0];
+                if (candidate && candidate.content) {
+                    const parts = candidate.content.parts || [];
                     const answerPart = parts.find(p => typeof p.text === 'string' && !p.thought) || parts.find(p => typeof p.text === 'string');
                     if (answerPart) {
-                        return { text: answerPart.text, usedModel: `${modelName} [思考:${selectedThinkingLevel}]` };
+                        return {
+                            text: answerPart.text,
+                            usedModel: `${modelName} [思考:${thinkingLevel}]`,
+                            finishReason: candidate.finishReason || "STOP"
+                        };
                     }
                 }
             } catch (err) {
@@ -806,6 +857,10 @@
         return null;
     }
 
+    function formatMarkdownSafely(text) {
+        return text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    }
+
     async function analyzeAerial() {
         const apiKey = document.getElementById('geminiApiKey').value.trim();
         if (!apiKey) { alert("画面上部にGemini APIキーを入力してください。"); return; }
@@ -813,6 +868,7 @@
 
         localStorage.setItem('gemini_api_key_forest', apiKey);
 
+        const selectedThinkingLevel = document.getElementById('thinkingLevelSelect')?.value || APP_DEFAULT_THINKING_LEVEL;
         const { heightM, widthM, areaM2 } = getFrameDimensions();
         const promptText = document.getElementById('aerialPrompt').value.trim();
         const resultArea = document.getElementById('aerialResultArea');
@@ -839,7 +895,10 @@
                     ]
                 }]
             };
-            const res = await callGeminiWithFallback(apiKey, payload, (m) => { activeModel = m; updateTimer(); });
+            const res = await callGeminiWithFallback(apiKey, payload, {
+                thinkingLevel: selectedThinkingLevel,
+                onStatusUpdate: (m) => { activeModel = m; updateTimer(); }
+            });
             const extractedVal = extractJsonNumber(res.text, "woody_cover_m2");
 
             if (extractedVal !== null) {
@@ -848,9 +907,14 @@
             }
 
             const actualFrameWoodyM2 = extractedVal !== null ? ((extractedVal * areaM2) / 100).toFixed(1) : null;
-            const cleanMarkdown = res.text.replace(/\{[\s\S]*?"woody_cover_m2"[\s\S]*?\}/g, '').trim();
+            const cleanMarkdown = formatMarkdownSafely(res.text.replace(/\{[\s\S]*?"woody_cover_m2"[\s\S]*?\}/g, '').trim());
+            const maxTokensWarning = res.finishReason === "MAX_TOKENS"
+                ? `<div class="warn-banner">⚠️ 出力トークン上限に達したため回答が途中で途切れた可能性があります。思考レベルを下げて再実行してください。</div>`
+                : '';
+
             resultArea.innerHTML = `
                 <span class="model-badge">使用モデル: ${res.usedModel}</span>
+                ${maxTokensWarning}
                 ${extractedVal !== null ? `<div style="font-weight:bold; color:#1b5e20; margin-bottom:6px;">👉 木本被ふく推定値: ${Math.round(extractedVal)} m² / 100m²（枠内 ${areaM2}m² 中 約${actualFrameWoodyM2}m²｜右欄へ反映済）</div>` : ''}
                 ${marked.parse(cleanMarkdown)}
             `;
@@ -869,6 +933,7 @@
 
         localStorage.setItem('gemini_api_key_forest', apiKey);
 
+        const selectedThinkingLevel = document.getElementById('thinkingLevelSelect')?.value || APP_DEFAULT_THINKING_LEVEL;
         const promptText = document.getElementById('groundPrompt').value.trim();
         const resultArea = document.getElementById('groundResultArea');
         const btn = document.getElementById('btnAnalyzeGround');
@@ -893,7 +958,10 @@
                     ]
                 }]
             };
-            const res = await callGeminiWithFallback(apiKey, payload, (m) => { activeModel = m; updateTimer(); });
+            const res = await callGeminiWithFallback(apiKey, payload, {
+                thinkingLevel: selectedThinkingLevel,
+                onStatusUpdate: (m) => { activeModel = m; updateTimer(); }
+            });
             const extractedVal = extractJsonNumber(res.text, "tall_tree_percent");
 
             if (extractedVal !== null) {
@@ -901,9 +969,14 @@
                 updateCalculation();
             }
 
-            const cleanMarkdown = res.text.replace(/\{[\s\S]*?"tall_tree_percent"[\s\S]*?\}/g, '').trim();
+            const cleanMarkdown = formatMarkdownSafely(res.text.replace(/\{[\s\S]*?"tall_tree_percent"[\s\S]*?\}/g, '').trim());
+            const maxTokensWarning = res.finishReason === "MAX_TOKENS"
+                ? `<div class="warn-banner">⚠️ 出力トークン上限に達したため回答が途中で途切れた可能性があります。思考レベルを下げて再実行してください。</div>`
+                : '';
+
             resultArea.innerHTML = `
                 <span class="model-badge">使用モデル: ${res.usedModel}</span>
+                ${maxTokensWarning}
                 ${extractedVal !== null ? `<div style="font-weight:bold; color:#1b5e20; margin-bottom:6px;">👉 高木性割合の推定値: ${Math.round(extractedVal)} %（右欄へ反映済）</div>` : ''}
                 ${marked.parse(cleanMarkdown)}
             `;
@@ -943,11 +1016,11 @@
         document.getElementById('formulaBreakdown').innerHTML = `
             <strong>【計算内訳】</strong><br>
             ・100m²あたりの高木性被覆面積 (D):<br>
-             ${B} m² × ${C}% ＝ <strong>${D.toFixed(1)} m² / 100m²</strong><br>
+            　${B} m² × ${C}% ＝ <strong>${D.toFixed(1)} m² / 100m²</strong><br>
             ・100m²あたりの高木性本数:<br>
-             ${D.toFixed(1)} m² ÷ ${A} m²/本 ＝ <strong>${treesPer100m2.toFixed(1)} 本 / 100m²</strong><br>
+            　${D.toFixed(1)} m² ÷ ${A} m²/本 ＝ <strong>${treesPer100m2.toFixed(1)} 本 / 100m²</strong><br>
             ・1ha（10,000m²）あたり換算:<br>
-             ${treesPer100m2.toFixed(1)} 本 × 100 ＝ <strong>${treesPerHa.toLocaleString()} 本 / ha</strong>
+            　${treesPer100m2.toFixed(1)} 本 × 100 ＝ <strong>${treesPerHa.toLocaleString()} 本 / ha</strong>
         `;
     }
 </script>
