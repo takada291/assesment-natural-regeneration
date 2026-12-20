@@ -261,7 +261,7 @@
 
 <!-- ヘッダー -->
 <div id="controls">
-    <span class="app-title">🌱 天然更新 v0.7</span>
+    <span class="app-title">🌱 天然更新 v0.7.1</span>
     
     <div class="control-group">
         <span>🔑 APIキー:</span>
@@ -271,6 +271,7 @@
     <div class="control-group">
         <span>🧠 思考レベル:</span>
         <select id="thinkingLevelSelect">
+            <option value="MINIMAL">Minimal (最速・最省コスト / Helium専用)</option>
             <option value="LOW">Low (高速・省コスト)</option>
             <option value="MEDIUM" selected>Medium (推奨バランス)</option>
             <option value="HIGH">High (高精度・標準)</option>
@@ -449,10 +450,11 @@
 </div>
 
 <script>
-    // アプリ別の既定思考レベル（"LOW" | "MEDIUM" | "HIGH"）
-    // ※検証後にコスト最適化で常時LOW運用へ切り替える場合はここを "LOW" に変更
+    // アプリ別の既定思考レベル（"MINIMAL" | "LOW" | "MEDIUM" | "HIGH"）
+    // ※検証後に速度・コスト重視へ切り替える場合は "MINIMAL" や "LOW" に変更
     const APP_DEFAULT_THINKING_LEVEL = "MEDIUM";
     const THINKING_LEVEL_STORAGE_KEY = "gemini_thinking_level_natural_regen";
+    const VALID_THINKING_LEVELS = ["MINIMAL", "LOW", "MEDIUM", "HIGH"];
 
     // ==========================================
     // 初期設定・APIキーおよび思考レベル読み込み
@@ -464,7 +466,7 @@
         }
         const levelSelect = document.getElementById('thinkingLevelSelect');
         const savedLevel = localStorage.getItem(THINKING_LEVEL_STORAGE_KEY);
-        if (savedLevel && ["LOW", "MEDIUM", "HIGH"].includes(savedLevel)) {
+        if (savedLevel && VALID_THINKING_LEVELS.includes(savedLevel)) {
             levelSelect.value = savedLevel;
         } else {
             levelSelect.value = APP_DEFAULT_THINKING_LEVEL;
@@ -477,13 +479,13 @@
     });
 
     // ==========================================
-    // Gemini API 共通基盤（2026年12月改定対応版）
-    // - MODEL_CANDIDATES: Hydrogen優先、429/503時の保険として3.8 Flash
-    // - 非推奨パラメータ（temperature/topP/topK/frequencyPenalty/presencePenalty）を除外
-    // - maxOutputTokens未制限で思考トークン消費による途切れを防止
-    // - アプリごとに thinkingLevel を引数指定可能
+    // Gemini API 共通基盤（Helium優先・2026年12月GA対応版）
+    // - MODEL_CANDIDATES: Helium最優先 → Hydrogenへフォールバック → 3.8 Flash（最終保険）
+    // - gemini-helium では思考レベル MINIMAL も利用可能（フォールバック先では自動的に LOW へ補正）
+    // - 非推奨パラメータ（temperature/topP/topK/frequencyPenalty/presencePenalty）を自動除外
+    // - maxOutputTokens未制限で思考トークン消費による出力途切れを防止
     // ==========================================
-    const MODEL_CANDIDATES = ["gemini-4-hydrogen", "gemini-3.8-flash"];
+    const MODEL_CANDIDATES = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"];
     const UNSUPPORTED_GEN_PARAMS = [
         "temperature", "topP", "topK", "frequencyPenalty", "presencePenalty"
     ];
@@ -498,21 +500,33 @@
         }
     }
 
+    function resolveThinkingLevelForModel(modelName, requestedLevel) {
+        if (!requestedLevel) return null;
+        const isHelium = modelName === "gemini-helium" || modelName.startsWith("gemini-helium-");
+        const supportsThinking = isHelium || modelName.startsWith("gemini-4") || modelName.startsWith("gemini-3");
+        if (!supportsThinking) return null;
+        // MINIMAL は gemini-helium 専用のため、Hydrogen や 3.8 Flash へフォールバック時は LOW へ安全変換
+        if (requestedLevel === "MINIMAL" && !isHelium) {
+            return "LOW";
+        }
+        return requestedLevel;
+    }
+
     function buildCleanPayload(basePayload, modelName, thinkingLevel) {
         const payload = JSON.parse(JSON.stringify(basePayload));
         const cleanConfig = { ...(payload.generationConfig || {}) };
         UNSUPPORTED_GEN_PARAMS.forEach(key => delete cleanConfig[key]);
 
-        const supportsThinking = modelName.startsWith("gemini-4") || modelName.startsWith("gemini-3");
-        if (supportsThinking && thinkingLevel) {
-            cleanConfig.thinkingConfig = { thinkingLevel: thinkingLevel };
+        const effectiveLevel = resolveThinkingLevelForModel(modelName, thinkingLevel);
+        if (effectiveLevel) {
+            cleanConfig.thinkingConfig = { thinkingLevel: effectiveLevel };
         }
         if (Object.keys(cleanConfig).length > 0) {
             payload.generationConfig = cleanConfig;
         } else {
             delete payload.generationConfig;
         }
-        return payload;
+        return { payload, effectiveLevel };
     }
 
     async function callGeminiWithFallback(apiKey, basePayload, options = {}) {
@@ -523,9 +537,9 @@
         let lastErrorMsg = "";
 
         for (const modelName of MODEL_CANDIDATES) {
-            if (onStatusUpdate) onStatusUpdate(`${modelName} (${thinkingLevel})`);
-            const requestPayload = buildCleanPayload(basePayload, modelName, thinkingLevel);
+            const { payload: requestPayload, effectiveLevel } = buildCleanPayload(basePayload, modelName, thinkingLevel);
             const hasThinking = Boolean(requestPayload.generationConfig?.thinkingConfig);
+            if (onStatusUpdate) onStatusUpdate(`${modelName} (${effectiveLevel || "DEFAULT"})`);
 
             try {
                 let response = await fetchWithTimeout(
@@ -537,7 +551,7 @@
 
                 // thinkingConfig が400系エラーとなる場合の安全フォールバック
                 if (data.error && response.status === 400 && hasThinking) {
-                    const fallbackPayload = buildCleanPayload(basePayload, modelName, null);
+                    const { payload: fallbackPayload } = buildCleanPayload(basePayload, modelName, null);
                     response = await fetchWithTimeout(
                         `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
                         { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fallbackPayload) },
@@ -558,7 +572,7 @@
                     if (answerPart) {
                         return {
                             text: answerPart.text,
-                            usedModel: `${modelName} [思考:${thinkingLevel}]`,
+                            usedModel: `${modelName} [思考:${effectiveLevel || "DEFAULT"}]`,
                             finishReason: candidate.finishReason || "STOP"
                         };
                     }
@@ -857,6 +871,12 @@
         return null;
     }
 
+    function stripJsonBlock(text, keyName) {
+        const fencedRegex = new RegExp('```(?:json)?\\s*\\{[\\s\\S]*?"' + keyName + '"[\\s\\S]*?\\}\\s*```', 'gi');
+        const bareRegex = new RegExp('\\{[\\s\\S]*?"' + keyName + '"[\\s\\S]*?\\}', 'gi');
+        return text.replace(fencedRegex, '').replace(bareRegex, '').trim();
+    }
+
     function formatMarkdownSafely(text) {
         return text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
     }
@@ -907,7 +927,7 @@
             }
 
             const actualFrameWoodyM2 = extractedVal !== null ? ((extractedVal * areaM2) / 100).toFixed(1) : null;
-            const cleanMarkdown = formatMarkdownSafely(res.text.replace(/\{[\s\S]*?"woody_cover_m2"[\s\S]*?\}/g, '').trim());
+            const cleanMarkdown = formatMarkdownSafely(stripJsonBlock(res.text, "woody_cover_m2"));
             const maxTokensWarning = res.finishReason === "MAX_TOKENS"
                 ? `<div class="warn-banner">⚠️ 出力トークン上限に達したため回答が途中で途切れた可能性があります。思考レベルを下げて再実行してください。</div>`
                 : '';
@@ -969,7 +989,7 @@
                 updateCalculation();
             }
 
-            const cleanMarkdown = formatMarkdownSafely(res.text.replace(/\{[\s\S]*?"tall_tree_percent"[\s\S]*?\}/g, '').trim());
+            const cleanMarkdown = formatMarkdownSafely(stripJsonBlock(res.text, "tall_tree_percent"));
             const maxTokensWarning = res.finishReason === "MAX_TOKENS"
                 ? `<div class="warn-banner">⚠️ 出力トークン上限に達したため回答が途中で途切れた可能性があります。思考レベルを下げて再実行してください。</div>`
                 : '';
